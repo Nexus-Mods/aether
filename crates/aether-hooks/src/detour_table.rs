@@ -293,6 +293,22 @@ macro_rules! detour_table {
                 ) -> NTSTATUS,
                 on_panic: STATUS_HOOK_PANICKED,
             }
+            // KernelBase's `FlushViewOfFile`, which .NET calls as it disposes of any view: NT
+            // refuses it for a view of a director file, which is the shim's own memory.
+            // Optional: a program that never flushes a view runs without it.
+            {
+                export: "NtFlushVirtualMemory",
+                stat: [FlushView = 60],
+                tramp: TRAMP_FLUSH_VIEW: NtFlushVirtualMemoryFn,
+                install: Optional, group: File, flags: [],
+                hook: flush_view_hook = flush_view_hook_body(
+                    process: HANDLE,
+                    base_address: *mut *mut c_void,
+                    region_size: *mut usize,
+                    iosb: *mut c_void,
+                ) -> NTSTATUS,
+                on_panic: STATUS_HOOK_PANICKED,
+            }
             {
                 export: "NtQueryVolumeInformationFile",
                 stat: [QVol = 14],

@@ -16,9 +16,12 @@
 //!   the section fails. Demand-paged: the READ is tried again, then the
 //!   fault becomes `STATUS_IN_PAGE_ERROR`, as NT raises for a mapped file
 //!   whose paging read fails. The zeros past the end of a file stay.
+//! - A flush of a view of a director file answers what a flush of a
+//!   read-only view of a real file does, and fills nothing.
 #![allow(unsafe_code)] // Win32 calls and reads through mapped views
 
 use crate::fakedirector::{self, pattern, Fake, Fault, Match, Options, ReadStyle};
+use crate::ntapi::{nt_flush_virtual_memory, Flushed, FLUSH_UNTOUCHED};
 use aether_protocol::{Opcode, Request, RequestFlags, Status};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
@@ -892,6 +895,386 @@ fn a_lazy_section_whose_section_reserve_fails_is_private_and_still_reads() {
     assert_eq!(aether_hooks::lazy_region_count("shared"), 1);
     assert!(bytes(v, TOUCH, PAGE) == want[TOUCH..TOUCH + PAGE]);
     unmap(v);
+    close(section);
+    close(file);
+}
+
+// ---- flushing views: NtFlushVirtualMemory, under FlushViewOfFile ---------
+
+const STATUS_NOT_MAPPED_VIEW: u32 = 0xC000_0019;
+const STATUS_NOT_MAPPED_DATA: u32 = 0xC000_0088;
+const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+/// `NtCurrentProcess()`.
+const THIS_PROCESS: HANDLE = -1isize as HANDLE;
+
+/// `MapViewOfFile` of `len` bytes at `at` (0: to the end), as `access` says.
+fn window(section: HANDLE, access: u32, at: usize, len: usize) -> *const u8 {
+    // SAFETY: a section this test created.
+    let v = unsafe { MapViewOfFile(section, access, 0, at as u32, len) };
+    assert!(!v.Value.is_null(), "MapViewOfFile: {}", last_error());
+    v.Value as *const u8
+}
+
+/// `FlushViewOfFile`: `Ok`, or the Win32 error.
+fn flush_view(v: *const u8, len: usize) -> Result<(), u32> {
+    use windows_sys::Win32::System::Memory::FlushViewOfFile;
+    // SAFETY: the call checks the range itself.
+    match unsafe { FlushViewOfFile(v.cast(), len) } {
+        0 => Err(last_error()),
+        _ => Ok(()),
+    }
+}
+
+/// `NtFlushVirtualMemory` of `size` bytes `at` bytes into the view `v`, its
+/// base made relative to the view's, so two views' answers compare.
+fn flush_nt(v: *const u8, at: usize, size: usize) -> Flushed {
+    let f = nt_flush_virtual_memory(THIS_PROCESS, v as usize + at, size);
+    Flushed {
+        base: f.base.wrapping_sub(v as usize),
+        ..f
+    }
+}
+
+/// Every flush here of `synth`, a view of a director file, answers what the
+/// same flush of `real`, the same view of a real file, does. `len` is the
+/// bytes each maps.
+fn assert_flushes_alike(what: &str, synth: *const u8, real: *const u8, len: usize) {
+    let end = len.next_multiple_of(PAGE);
+    let ranges = [
+        // The whole view, by a length of 0, its bytes, and its pages.
+        (0, 0),
+        (0, len),
+        (0, end),
+        // Part of it, from inside: the base comes back at its page.
+        (0, 1),
+        (PAGE + 904, 0),
+        (PAGE + 904, 100),
+        (PAGE + 904, PAGE - 904),
+        (end - 1, 0),
+        (end - 1, 1),
+        // Past its end.
+        (0, end + 1),
+        (0, end + PAGE),
+        (PAGE + 904, end),
+        (end - 1, 2),
+        // A length that wraps the address space.
+        (0, usize::MAX),
+        (PAGE + 904, usize::MAX - PAGE),
+    ];
+    for (at, size) in ranges {
+        assert_eq!(
+            flush_nt(synth, at, size),
+            flush_nt(real, at, size),
+            "{what}: {size:#x} bytes at {at:#x} (left: the director's file, right: a real one)"
+        );
+    }
+    // And what those answers are, so that both failing cannot pass.
+    let ok = |base, size| Flushed {
+        status: 0,
+        base,
+        size,
+        iosb: (0, 0),
+    };
+    assert_eq!(flush_nt(synth, 0, 0), ok(0, 0), "{what}");
+    assert_eq!(flush_nt(synth, PAGE + 904, 100), ok(PAGE, 100), "{what}");
+    assert_eq!(
+        flush_nt(synth, PAGE + 904, end),
+        Flushed {
+            status: STATUS_NOT_MAPPED_VIEW,
+            base: PAGE,
+            size: end,
+            iosb: (STATUS_NOT_MAPPED_VIEW, 0),
+        },
+        "{what}"
+    );
+    // A 32-bit length wraps nothing in the 64-bit kernel: it runs past the view.
+    let wraps = flush_nt(synth, 0, usize::MAX);
+    if cfg!(target_pointer_width = "64") {
+        assert_eq!(wraps.status, STATUS_INVALID_PARAMETER, "{what}");
+        assert_eq!(wraps.iosb, FLUSH_UNTOUCHED, "{what}");
+    } else {
+        assert_eq!(wraps.status, STATUS_NOT_MAPPED_VIEW, "{what}");
+    }
+}
+
+/// A file of `len` pattern bytes on disk, outside every root.
+fn real_file(len: usize) -> PathBuf {
+    let dir = aether_testkit::tempdir().expect("temp folder");
+    let real = dir.path().join("real.bin");
+    std::fs::write(&real, pattern(len)).unwrap();
+    std::mem::forget(dir);
+    real
+}
+
+/// What .NET's `MemoryMappedViewAccessor` does as it is disposed.
+#[test]
+fn flush_view_of_file_of_a_director_file_succeeds() {
+    isolate!();
+    let len = 100_000;
+    let (root, _served) = serve(
+        Fake::new().with(FILE, pattern(len), ReadStyle::Whole),
+        false,
+    );
+    let file = open(&root.join(FILE), GENERIC_READ);
+    let section = mapping(file, PAGE_READONLY).expect("CreateFileMappingW");
+    let v = view(section);
+    assert_eq!(flush_view(v, 0), Ok(()));
+    assert_eq!(flush_view(v, len), Ok(()));
+    // With the section and file closed, as a program may, it is still a view.
+    close(section);
+    close(file);
+    assert_eq!(flush_view(v, 0), Ok(()));
+    unmap(v);
+    assert!(flush_view(v, 0).is_err(), "no view is there any more");
+}
+
+#[test]
+fn a_flush_of_an_eager_section_s_view_answers_as_a_real_file_s() {
+    isolate!();
+    // Not a whole number of pages: a view ends at its last page's end.
+    let len = 200_000;
+    let (root, _served) = serve(
+        Fake::new().with(FILE, pattern(len), ReadStyle::Whole),
+        false,
+    );
+    let file = open(&root.join(FILE), GENERIC_READ);
+    let section = mapping(file, PAGE_READONLY).expect("CreateFileMappingW");
+    let real = open(&real_file(len), GENERIC_READ);
+    let real_section = mapping(real, PAGE_READONLY).expect("a real section");
+
+    // A window alone first: what follows it in the section is not its own.
+    let (w, rw) = (
+        window(section, FILE_MAP_READ, 65536, 10_000),
+        window(real_section, FILE_MAP_READ, 65536, 10_000),
+    );
+    assert_flushes_alike("a window", w, rw, 10_000);
+    let (v, rv) = (view(section), view(real_section));
+    assert_flushes_alike("the whole file", v, rv, len);
+    // The whole view holds the window's address too, before and after it goes.
+    assert_eq!(flush_nt(v, 65536, 10 * PAGE).status, 0);
+    unmap(w);
+    assert_eq!(flush_nt(v, 65536, 10 * PAGE).status, 0);
+    for v in [v, rv, rw] {
+        unmap(v);
+    }
+    for h in [section, file, real_section, real] {
+        close(h);
+    }
+}
+
+#[test]
+fn a_flush_of_a_demand_paged_view_answers_as_a_real_file_s_and_fills_nothing() {
+    isolate!();
+    let want = pattern(LAZY);
+    let real = open(&real_file(LAZY), GENERIC_READ);
+    let real_section = mapping(real, PAGE_READONLY).expect("a real section");
+    let (root, served) = serve(Fake::new().with(FILE, want.clone(), ReadStyle::Whole), true);
+    // Both backings: a pagefile section of its own, and private memory.
+    for private in [false, true] {
+        aether_hooks::fail_shared_lazy_reserve(private);
+        let file = open(&root.join(FILE), GENERIC_READ);
+        let section = mapping(file, PAGE_READONLY).expect("CreateFileMappingW");
+        let mark = served.recorder.mark();
+
+        let (w, rw) = (
+            window(section, FILE_MAP_READ, TOUCH, 2 * PAGE),
+            window(real_section, FILE_MAP_READ, TOUCH, 2 * PAGE),
+        );
+        assert_flushes_alike("an unfilled window", w, rw, 2 * PAGE);
+        let (v, rv) = (view(section), view(real_section));
+        assert_flushes_alike("the whole file", v, rv, LAZY);
+        assert_eq!(flush_view(v, 0), Ok(()));
+        assert_eq!(
+            served.recorder.total_since(mark),
+            0,
+            "a flush crossed the ring"
+        );
+
+        // Still unfilled, and still filled on its first touch.
+        assert!(bytes(v, TOUCH, PAGE) == want[TOUCH..TOUCH + PAGE]);
+        assert_eq!(read_offsets(served, mark), [TOUCH as u64]);
+        for v in [v, w, rv, rw] {
+            unmap(v);
+        }
+        close(section);
+        close(file);
+    }
+    assert_eq!(aether_hooks::lazy_region_count("shared"), 1);
+    assert_eq!(aether_hooks::lazy_region_count("private-reserve-failed"), 1);
+}
+
+/// A flush of a real file's writable view goes to NT: the bytes are the
+/// file's, and nothing is claimed for an address no view holds.
+#[test]
+fn flushes_of_real_views_and_other_memory_are_nt_s() {
+    isolate!();
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, PAGE_READWRITE};
+    let (root, _served) = serve(
+        Fake::new().with(FILE, pattern(MIB), ReadStyle::Whole),
+        false,
+    );
+    // A synthetic view is live throughout, so the shim does look.
+    let file = open(&root.join(FILE), GENERIC_READ);
+    let section = mapping(file, PAGE_READONLY).expect("CreateFileMappingW");
+    let synth = view(section);
+
+    let path = real_file(3 * PAGE);
+    let real = open(&path, GENERIC_READ | GENERIC_WRITE);
+    let real_section = mapping(real, PAGE_READWRITE).expect("a real section");
+    let v = window(real_section, FILE_MAP_WRITE, 0, 0);
+    // SAFETY: a writable view of three pages.
+    unsafe { v.cast_mut().add(PAGE).write_volatile(0xA5) };
+    assert_eq!(flush_view(v, 0), Ok(()));
+    assert_eq!(flush_nt(v, PAGE + 1, 1).status, 0);
+    assert_eq!(flush_nt(v, 0, 4 * PAGE).status, STATUS_NOT_MAPPED_VIEW);
+    unmap(v);
+    close(real_section);
+    close(real);
+    assert_eq!(std::fs::read(&path).unwrap()[PAGE], 0xA5);
+
+    let heap = vec![0u8; 2 * PAGE];
+    assert_eq!(
+        flush_nt(heap.as_ptr(), 0, 1).status,
+        STATUS_NOT_MAPPED_VIEW,
+        "private memory that is no view"
+    );
+    unmap(synth);
+    close(section);
+    close(file);
+}
+
+/// The process a flush names decides whose view it is: another process has
+/// none at a synthetic view's address, and a bad handle is refused.
+#[test]
+fn a_flush_names_the_process_whose_view_it_is() {
+    isolate!();
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_FREE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_VM_OPERATION,
+    };
+    // Started before the hooks, which would inject it; it waits on its input.
+    let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+    let mut other = std::process::Command::new(Path::new(&system).join(r"System32\cmd.exe"))
+        .args(["/d", "/q", "/k"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("a second process");
+    let (root, _served) = serve(
+        Fake::new().with(FILE, pattern(MIB), ReadStyle::Whole),
+        false,
+    );
+    let file = open(&root.join(FILE), GENERIC_READ);
+    // A view where the other process has nothing: it may have a view of its
+    // own at any one address, and NT would flush that.
+    let mut mapped = Vec::new();
+    let v = loop {
+        let section = mapping(file, PAGE_READONLY).expect("CreateFileMappingW");
+        let v = view(section);
+        mapped.push((v, section));
+        // SAFETY: a query of the other process, into a block of this one.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        let n = unsafe {
+            VirtualQueryEx(
+                other.as_raw_handle().cast(),
+                v.cast(),
+                &mut mbi,
+                core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(n, 0, "VirtualQueryEx: {}", last_error());
+        if mbi.State == MEM_FREE {
+            break v;
+        }
+        assert!(mapped.len() < 100, "no address free in the other process");
+    };
+
+    let there = nt_flush_virtual_memory(other.as_raw_handle().cast(), v as usize, 0);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(there.status, STATUS_NOT_MAPPED_VIEW, "{there:x?}");
+
+    let bad = nt_flush_virtual_memory(0x7FF0usize as HANDLE, v as usize, 0);
+    assert_eq!(bad.status, STATUS_INVALID_HANDLE, "{bad:x?}");
+    assert_eq!(bad.iosb, FLUSH_UNTOUCHED);
+
+    // SAFETY: a handle to this process, closed below.
+    let me = unsafe { OpenProcess(PROCESS_VM_OPERATION, 0, GetCurrentProcessId()) };
+    assert!(!me.is_null(), "OpenProcess: {}", last_error());
+    assert_eq!(nt_flush_virtual_memory(me, v as usize, 0).status, 0);
+    close(me);
+    for (v, section) in mapped {
+        unmap(v);
+        close(section);
+    }
+    close(file);
+}
+
+/// An image view holds no data to flush, a real DLL's or a served one's:
+/// NT says so, and `FlushViewOfFile` takes that for success.
+#[test]
+fn a_flush_of_a_served_image_s_view_answers_as_a_real_image_s() {
+    isolate!();
+    let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+    let on_disk = Path::new(&system).join("System32").join("version.dll");
+    let pe = std::fs::read(&on_disk).expect("a system DLL to serve");
+    let cfg = aether_testkit::tempdir().expect("temp folder");
+    std::env::set_var(aether_env::SHIM_CONFIG, cfg.path().join("shim.cfg"));
+    let (root, _served) = serve(
+        Fake::new().with("bin/version.dll", pe, ReadStyle::Whole),
+        false,
+    );
+    for path in [on_disk, root.join("bin/version.dll")] {
+        let file = open(&path, GENERIC_READ | GENERIC_EXECUTE);
+        let section = mapping(file, PAGE_READONLY | SEC_IMAGE).expect("an image section");
+        let v = view(section);
+        let f = flush_nt(v, PAGE + 1, 1);
+        assert_eq!(f.status, STATUS_NOT_MAPPED_DATA, "{}", path.display());
+        assert_eq!((f.base, f.size), (PAGE, 1), "{}", path.display());
+        assert_eq!(flush_view(v, 0), Ok(()), "{}", path.display());
+        unmap(v);
+        close(section);
+        close(file);
+    }
+}
+
+/// A copy-on-write view's writes are the process's own, so its flush has
+/// nothing to lose. A shared writable view's never reach the director (a
+/// known gap), so its flush is not reported as done.
+#[test]
+fn a_flush_never_claims_a_shared_writable_view_s_lost_writes() {
+    isolate!();
+    use windows_sys::Win32::System::Memory::{FILE_MAP_COPY, FILE_MAP_WRITE, PAGE_READWRITE};
+    let (root, served) = serve(
+        Fake::new().with(FILE, pattern(MIB), ReadStyle::Whole),
+        false,
+    );
+    let file = open(&root.join(FILE), GENERIC_READ);
+    let section = mapping(file, PAGE_READWRITE).expect("CreateFileMappingW");
+    let copy = window(section, FILE_MAP_COPY, 0, 0);
+    assert_eq!(flush_view(copy, 0), Ok(()));
+    unmap(copy);
+
+    let shared = window(section, FILE_MAP_WRITE, 0, 0);
+    let mark = served.recorder.mark();
+    // SAFETY: a writable view of the whole file.
+    unsafe { shared.cast_mut().write_volatile(0xA5) };
+    assert!(
+        flush_view(shared, 0).is_err(),
+        "a flush claimed bytes that went nowhere"
+    );
+    assert_eq!(served.recorder.count_since(mark, Opcode::Write), 0);
+    // A read-only view of the same bytes does not hide the writable one.
+    let read = view(section);
+    assert!(flush_view(read, 0).is_err());
+    unmap(shared);
+    unmap(read);
+    let read = view(section);
+    assert_eq!(flush_view(read, 0), Ok(()));
+    unmap(read);
     close(section);
     close(file);
 }

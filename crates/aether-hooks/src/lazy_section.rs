@@ -651,7 +651,7 @@ pub(crate) unsafe fn create_lazy_data_section(fh: u64, file_size: u64) -> Option
     if warm > 0 {
         let _ = ensure_range(base_u, 0, warm);
     }
-    match crate::synth_section::register_mapped_image(base_u, file_size) {
+    match crate::synth_section::register_data(base_u, file_size) {
         Some(h) => Some(h),
         None => {
             forget(base_u);
@@ -1163,7 +1163,7 @@ mod tests {
 
     /// Mirrors `map_view_hook` / `unmap_view_hook`. Keep in step with `hook/section.rs`.
     fn hook_map(h: isize, off: u64, want: u64) -> usize {
-        let (base, _) = crate::synth_section::map_view(h, off, want).expect("map_view");
+        let (base, _) = crate::synth_section::map_view(h, off, want, false).expect("map_view");
         base
     }
 
@@ -1349,7 +1349,7 @@ mod tests {
         } as usize;
         assert!(base != 0);
         assert!(track_eager_section(base, size));
-        let h = crate::synth_section::register_mapped_image(base, size).expect("register");
+        let h = crate::synth_section::register_data(base, size).expect("register");
 
         let mapped = hook_map(h, 0, 0);
         assert!(

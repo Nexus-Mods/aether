@@ -584,6 +584,11 @@ leave every other window, and any later remap of the still-open section,
 valid. The VA is released only once the section handle is closed **and** the last
 view is gone. Getting this wrong produces crashes far away from the cause.
 
+Either kind of view is the shim's own memory, not a file's, so the calls that
+take an address inside a view need an answer from the shim: the unmaps, and
+`NtFlushVirtualMemory` under `FlushViewOfFile`
+([`shim-invariants.md`](shim-invariants.md), "Flushing a mapped view").
+
 ### 4.5 A file has more than one name
 
 This is the defect class that costs the most:

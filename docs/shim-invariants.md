@@ -698,3 +698,40 @@ completion its caller expected, in the report's async section. A handle bound to
 is the case still not delivered; `iocp_binds` counts those. `FailImmediately` needs no branch:
 `false` means the caller is willing to block for the lock, and an immediate grant satisfies that
 strictly better than waiting.
+
+## Flushing a mapped view
+
+`NtFlushVirtualMemory` in a view of a director file answers as it does in a read-only view of a real
+file. It never fills a page and never claims a write that was lost.
+
+### `flush_view_hook_body`: NT first, then the views it does not know
+
+From `hook/section.rs` and `synth_section.rs` (`flush_status`).
+
+A view of a director file is private memory (filled whole) or a view of a pagefile section
+(demand-paged). NT answers a flush in the first `STATUS_NOT_MAPPED_VIEW`, which `FlushViewOfFile`
+reports as `ERROR_INVALID_ADDRESS`, and in the second `STATUS_NOT_MAPPED_DATA`, which it takes for
+success. .NET flushes each view of a `MemoryMappedFile` as it is disposed, read-only ones too, and
+throws on the error.
+
+The real call goes first, and only those two statuses are looked at again. So NT itself checks the
+process handle, the pointers and a length that wraps, rounds the base down to its page, and flushes a
+real file's view; a real view's flush takes no lock of ours.
+
+What NT answers for a read-only view of a real file, measured on Windows 11 and compared call by call
+in `tests/harness/sections.rs`:
+
+- A range inside the view, to the end of its last page: `STATUS_SUCCESS`, the base rounded down to its
+  page, the size as it was given (0, "to the end of the view", stays 0), and an `IO_STATUS_BLOCK` of
+  `STATUS_SUCCESS` and 0.
+- A range that runs past the view: `STATUS_NOT_MAPPED_VIEW`, in the block too, the base rounded. The
+  range runs from the address given, not from its page. The view is the one mapped, not the section's
+  whole region: a window ends where the caller's view does.
+- An image's view: `STATUS_NOT_MAPPED_DATA`. A served image's view is a real one, of the file the shim
+  wrote for it; one the shim mapped itself gives the same answer from the table.
+
+**A shared writable view is left to NT.** The shim maps one when asked, but what the program writes
+there stays in its memory and never reaches the director. This is a known gap. A flush is where a
+program learns whether its bytes were stored, so the shim does not answer success for it: the flush
+fails as it would with no hook (a demand-paged view's is `STATUS_NOT_MAPPED_DATA`, which
+`FlushViewOfFile` hides). A copy-on-write view's writes are the process's own, and its flush succeeds.

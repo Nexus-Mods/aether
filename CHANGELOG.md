@@ -3,6 +3,20 @@
 What each Aether release changes for a director or a program built on
 Aether's crates. Newest first.
 
+## Unreleased
+
+### Fixed
+
+- `FlushViewOfFile` of a view of a director file of up to 256 MiB failed
+  with `ERROR_INVALID_ADDRESS`: such a view is the shim's own memory, and
+  NT flushes only a file's. .NET flushes every view of a `MemoryMappedFile`
+  as it is disposed, so a program that read a served file through one threw
+  an `IOException` there (SMAPI's SpaceCore died on entry). The shim now
+  hooks `NtFlushVirtualMemory` and answers for its views, demand-paged ones
+  too, what NT answers for a read-only view of a real file; it reads and
+  sends nothing. A shared writable view's flush still fails as before: what
+  a program writes through one never reaches the director.
+
 ## 1.2.1
 
 ### Removed

@@ -1,12 +1,15 @@
-//! Sections and views: `NtCreateSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`(`Ex`).
+//! Sections and views: `NtCreateSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`(`Ex`),
+//! `NtFlushVirtualMemory`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::{
-    ShimIoGuard, TRAMP_CREATE_SECTION, TRAMP_MAP_VIEW, TRAMP_UNMAP_VIEW, TRAMP_UNMAP_VIEW_EX,
+    ShimIoGuard, TRAMP_CREATE_SECTION, TRAMP_FLUSH_VIEW, TRAMP_MAP_VIEW, TRAMP_UNMAP_VIEW,
+    TRAMP_UNMAP_VIEW_EX,
 };
 use crate::ntdef::{
     NtCreateSectionFn, ObjectAttributes, SEC_IMAGE, STATUS_INVALID_FILE_FOR_SECTION,
-    STATUS_INVALID_HANDLE, STATUS_SECTION_TOO_BIG, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    STATUS_INVALID_HANDLE, STATUS_NOT_MAPPED_DATA, STATUS_NOT_MAPPED_VIEW, STATUS_SECTION_TOO_BIG,
+    STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
 use crate::synth_file::FileView;
 use core::ffi::c_void;
@@ -289,7 +292,7 @@ unsafe fn fuse_create_section(
     // Track the allocation so NtClose frees it — otherwise every eager section
     // leaks up to EAGER_MAX for the life of the process.
     crate::lazy_section::track_eager_section(base as usize, size);
-    match crate::synth_section::register_mapped_image(base as usize, size) {
+    match crate::synth_section::register_data(base as usize, size) {
         Some(h) => {
             if !section_handle.is_null() {
                 // SAFETY: raw access under the NT-pointer contract (hook/mod.rs).
@@ -398,7 +401,9 @@ pub(super) unsafe fn map_view_hook_body(
             // SAFETY: raw access under the NT-pointer contract (hook/mod.rs).
             unsafe { *view_size as u64 }
         };
-        match crate::synth_section::map_view(section as isize, off, want) {
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+        let writable = protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0;
+        match crate::synth_section::map_view(section as isize, off, want, writable) {
             Some((base, size)) => {
                 if !base_address.is_null() {
                     // SAFETY: raw access under the NT-pointer contract (hook/mod.rs).
@@ -480,6 +485,57 @@ pub(super) unsafe fn unmap_view_ex_hook_body(
     }
     // SAFETY: the original NT function, called with valid NT arguments.
     unsafe { tramp(process, base, flags) }
+}
+
+/// `NtFlushVirtualMemory` hook, the call `FlushViewOfFile` makes: a flush in
+/// a view of a director file answers as one in a read-only view of a real
+/// file does. A synthetic view is the shim's own memory, not a file's view,
+/// so NT refuses it; there is nothing to write back, so nothing is read,
+/// filled or sent.
+///
+/// NT goes first: it checks the process handle, the pointers and the range,
+/// rounds the base down to its page, and flushes a view that is a real
+/// file's. Only its "no such view" and "not a data file's view" are looked
+/// at again ([`crate::synth_section::flush_status`]).
+/// See docs/shim-invariants.md, "Flushing a mapped view".
+pub(super) unsafe fn flush_view_hook_body(
+    process: HANDLE,
+    base_address: *mut *mut c_void,
+    region_size: *mut usize,
+    iosb: *mut c_void,
+) -> NTSTATUS {
+    let _hs = crate::hookstats::Timed::new(crate::hookstats::Hook::FlushView);
+    let tramp = match TRAMP_FLUSH_VIEW.get() {
+        Some(t) => t,
+        None => return STATUS_UNSUCCESSFUL,
+    };
+    // Read first: NT rounds the base, and the range runs from the address
+    // the caller gave.
+    let asked = if base_address.is_null() || region_size.is_null() {
+        None
+    } else {
+        // SAFETY: raw access under the NT-pointer contract (hook/mod.rs).
+        Some(unsafe {
+            (
+                core::ptr::read_unaligned(base_address) as usize,
+                core::ptr::read_unaligned(region_size),
+            )
+        })
+    };
+    // SAFETY: the original NT function, called with the caller's arguments.
+    let st = unsafe { tramp(process, base_address, region_size, iosb) };
+    if st != STATUS_NOT_MAPPED_VIEW && st != STATUS_NOT_MAPPED_DATA {
+        return st;
+    }
+    let Some(st_synth) = asked
+        .and_then(|(addr, size)| crate::synth_section::flush_status(addr, size))
+        .filter(|_| is_this_process(process))
+    else {
+        return st;
+    };
+    // SAFETY: same NT-pointer contract as this fn (hook/mod.rs).
+    unsafe { crate::ntbuf::iosb_set(iosb, st_synth, 0) };
+    st_synth
 }
 
 /// Retire one reference to the synthetic view at `base`; `false` when it is

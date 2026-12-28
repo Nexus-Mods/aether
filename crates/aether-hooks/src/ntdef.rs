@@ -355,6 +355,21 @@ pub(crate) type NtUnmapViewOfSectionExFn = unsafe extern "system" fn(
     u32,         // Flags
 ) -> NTSTATUS;
 
+/// `ntdll!NtFlushVirtualMemory`: what `FlushViewOfFile` calls.
+pub(crate) type NtFlushVirtualMemoryFn = unsafe extern "system" fn(
+    HANDLE,           // ProcessHandle
+    *mut *mut c_void, // BaseAddress
+    *mut usize,       // RegionSize
+    *mut c_void,      // IoStatusBlock
+) -> NTSTATUS;
+
+/// `STATUS_NOT_MAPPED_VIEW`: no view holds the whole range; maps to
+/// `ERROR_INVALID_ADDRESS`.
+pub(crate) const STATUS_NOT_MAPPED_VIEW: NTSTATUS = 0xC000_0019u32 as i32;
+/// `STATUS_NOT_MAPPED_DATA`: the view is not of a data file (an image, a
+/// pagefile section). `FlushViewOfFile` takes it for success.
+pub(crate) const STATUS_NOT_MAPPED_DATA: NTSTATUS = 0xC000_0088u32 as i32;
+
 /// `FileBasicInformation` (class 4).
 pub(crate) const FILE_BASIC_INFORMATION: u32 = 4;
 /// `FileStandardInformation` (class 5).

@@ -171,6 +171,44 @@ pub(crate) fn abs_name(path: &str) -> AbsName {
     }
 }
 
+/// What `NtFlushVirtualMemory` answered: its status, and what it left in
+/// each of its three out parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Flushed {
+    pub(crate) status: u32,
+    pub(crate) base: usize,
+    pub(crate) size: usize,
+    /// `Status` and `Information`; [`FLUSH_UNTOUCHED`] where the call wrote
+    /// nothing.
+    pub(crate) iosb: (u32, usize),
+}
+
+/// What [`nt_flush_virtual_memory`] fills the `IO_STATUS_BLOCK` with first.
+pub(crate) const FLUSH_UNTOUCHED: (u32, usize) = (0x5555_5555, 0x5555_5555);
+
+/// `NtFlushVirtualMemory` of `size` bytes at `base` in `process`: the call
+/// under `FlushViewOfFile`, which hides its out parameters.
+pub(crate) fn nt_flush_virtual_memory(process: *mut c_void, base: usize, size: usize) -> Flushed {
+    type NtFlushVirtualMemoryFn = unsafe extern "system" fn(
+        *mut c_void,
+        *mut *mut c_void,
+        *mut usize,
+        *mut [usize; 2],
+    ) -> i32;
+    let p = ntdll_proc("NtFlushVirtualMemory").expect("NtFlushVirtualMemory");
+    let f: NtFlushVirtualMemoryFn = unsafe { core::mem::transmute(p) };
+    let mut b = base as *mut c_void;
+    let mut n = size;
+    let mut iosb = [FLUSH_UNTOUCHED.0 as usize, FLUSH_UNTOUCHED.1];
+    let status = unsafe { f(process, &mut b, &mut n, &mut iosb) };
+    Flushed {
+        status: status as u32,
+        base: b as usize,
+        size: n,
+        iosb: (iosb[0] as u32, iosb[1]),
+    }
+}
+
 /// `NtDeleteFile` against an absolute path. Returns the raw `NTSTATUS`.
 pub(crate) fn nt_delete_file(path: &str) -> i32 {
     let Some(p) = ntdll_proc("NtDeleteFile") else {

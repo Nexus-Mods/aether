@@ -36,6 +36,7 @@ mod caches_names;
 mod caches_read;
 mod caches_registry;
 mod child_start;
+mod copies;
 mod costs;
 mod early_layer;
 mod fault_table;

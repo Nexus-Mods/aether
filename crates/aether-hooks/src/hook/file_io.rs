@@ -1,12 +1,13 @@
-//! `NtReadFile`, `NtWriteFile`, `NtLockFile`, `NtUnlockFile`, `NtFlushBuffersFile`.
+//! `NtReadFile`, `NtWriteFile`, `NtCopyFileChunk`, `NtLockFile`, `NtUnlockFile`, `NtFlushBuffersFile`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::{
-    open_synth, synth_path, TRAMP_FLUSH, TRAMP_LOCK, TRAMP_READ, TRAMP_UNLOCK, TRAMP_WRITE,
+    open_synth, synth_path, TRAMP_COPY_CHUNK, TRAMP_FLUSH, TRAMP_LOCK, TRAMP_READ, TRAMP_UNLOCK,
+    TRAMP_WRITE,
 };
 use crate::ntdef::{
-    STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_INVALID_HANDLE, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL,
+    STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE,
+    STATUS_INVALID_PARAMETER, STATUS_PENDING, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
 use crate::synth_file::FileView;
 use core::ffi::c_void;
@@ -389,4 +390,232 @@ pub(super) unsafe fn read_hook_body(
             key,
         )
     }
+}
+
+/// How much of a copy is in memory at once.
+const COPY_PIECE: usize = 1 << 20;
+
+/// Memory of whole pages, as a handle opened without buffering needs, freed when dropped.
+struct Pages(*mut c_void);
+
+impl Pages {
+    fn new(len: usize) -> Option<Pages> {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+        };
+        // SAFETY: a fresh allocation.
+        let p = unsafe {
+            VirtualAlloc(
+                core::ptr::null(),
+                len,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        (!p.is_null()).then_some(Pages(p))
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+        // SAFETY: what `new` allocated, freed once.
+        unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+    }
+}
+
+/// An event of our own for a real handle that may be asynchronous, closed when dropped.
+struct Waited(HANDLE);
+
+impl Waited {
+    fn new() -> Option<Waited> {
+        // SAFETY: an unnamed manual-reset event.
+        let h = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                core::ptr::null(),
+                1,
+                0,
+                core::ptr::null(),
+            )
+        };
+        (!h.is_null()).then_some(Waited(h))
+    }
+
+    /// What one read or write (`call`, given the event and a status block) came to, waited
+    /// for when it is pending: its status and its count.
+    fn run(&self, call: impl FnOnce(HANDLE, *mut c_void) -> NTSTATUS) -> (NTSTATUS, usize) {
+        // `Status`, in the low half of a pointer's width, and `Information`.
+        let mut iosb = [0usize; 2];
+        // The low bit keeps the completion from a port the caller bound to the file: that port
+        // waits for the copy, not for its parts. NT ignores it in the handle.
+        let event = (self.0 as usize | 1) as HANDLE;
+        let block = iosb.as_mut_ptr();
+        let st = call(event, block.cast());
+        if st != STATUS_PENDING {
+            return (st, iosb[1]);
+        }
+        // SAFETY: our event, which the I/O that is pending sets. The block must outlive it, so
+        // the wait has no end but that.
+        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.0, u32::MAX) };
+        // SAFETY: as above: NT has filled it in, behind the compiler's back.
+        let [st, n] = unsafe { core::ptr::read_volatile(block.cast::<[usize; 2]>()) };
+        (st as u32 as NTSTATUS, n)
+    }
+}
+
+/// `NtCopyFileChunk` hook: what `CopyFile` copies with since Windows 11 22H2. Two real files
+/// are NT's. With a director file at either end the bytes are read and written here, by the
+/// bodies of `NtReadFile`'s and `NtWriteFile`'s hooks, which take either kind of handle, so
+/// the caches, sizes and failures are theirs.
+///
+/// Answered synchronously, like [`read_hook_body`], with what NT answers for two real files:
+/// a copy that meets the end of the source is shorter, one that begins there is
+/// `STATUS_END_OF_FILE`. A failure after some of it landed reports the failure and how much.
+/// See docs/shim-invariants.md, "Copying a file".
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn copy_chunk_hook_body(
+    source: HANDLE,
+    dest: HANDLE,
+    event: HANDLE,
+    iosb: *mut c_void,
+    length: u32,
+    source_offset: *const i64,
+    dest_offset: *const i64,
+    source_key: *const u32,
+    dest_key: *const u32,
+    flags: u32,
+) -> NTSTATUS {
+    let _hs = crate::hookstats::Timed::new(crate::hookstats::Hook::CopyChunk);
+    let tramp = match TRAMP_COPY_CHUNK.get() {
+        Some(t) => t,
+        None => return STATUS_UNSUCCESSFUL,
+    };
+    let synth = |h: HANDLE| crate::synth_file::is_fuse_synth(h as isize);
+    if !synth(source) && !synth(dest) {
+        // SAFETY: the original NT function, called with valid NT arguments.
+        return unsafe {
+            tramp(
+                source,
+                dest,
+                event,
+                iosb,
+                length,
+                source_offset,
+                dest_offset,
+                source_key,
+                dest_key,
+                flags,
+            )
+        };
+    }
+    if [source, dest]
+        .into_iter()
+        .any(|h| synth(h) && !open_synth(h))
+    {
+        return STATUS_INVALID_HANDLE;
+    }
+    // SAFETY: same NT-pointer contract as this fn (hook/mod.rs).
+    let offsets = unsafe {
+        (
+            crate::ntbuf::explicit_offset(source_offset),
+            crate::ntbuf::explicit_offset(dest_offset),
+        )
+    };
+    let (Some(from), Some(to)) = offsets else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let want = length as usize;
+    let (st, copied) = if want == 0 {
+        (STATUS_SUCCESS, 0)
+    } else {
+        let (Some(buf), Some(waited)) = (Pages::new(want.min(COPY_PIECE)), Waited::new()) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        // SAFETY: two open handles, and a key each or NULL, as the caller gave them.
+        unsafe {
+            copy_pieces(
+                source,
+                dest,
+                (from, to),
+                want,
+                &buf,
+                &waited,
+                (source_key, dest_key),
+            )
+        }
+    };
+    // SAFETY: same NT-pointer contract as this fn (hook/mod.rs).
+    unsafe { crate::ntbuf::iosb_set(iosb, st, copied) };
+    if st == STATUS_SUCCESS {
+        // SAFETY: as above; no APC.
+        unsafe { complete(event, core::ptr::null(), core::ptr::null(), iosb) };
+    }
+    st
+}
+
+/// Copies `want` bytes (not 0) from `from` in `source` to `to` in `dest`, a buffer at a time:
+/// what it came to, and how many landed. A director file's position is left where a real
+/// synchronous file's is, after the last byte copied.
+///
+/// # Safety
+/// Both handles are open, `buf` holds `want.min(COPY_PIECE)` bytes, and a key is readable or
+/// NULL.
+unsafe fn copy_pieces(
+    source: HANDLE,
+    dest: HANDLE,
+    (from, to): (u64, u64),
+    want: usize,
+    buf: &Pages,
+    waited: &Waited,
+    (source_key, dest_key): (*const u32, *const u32),
+) -> (NTSTATUS, usize) {
+    let none = core::ptr::null();
+    let moved = |h: HANDLE, at: u64| {
+        if crate::synth_file::is_fuse_synth(h as isize) {
+            crate::synth_file::set_position(h as isize, at);
+        }
+    };
+    let mut done = 0usize;
+    while done < want {
+        let piece = (want - done).min(COPY_PIECE);
+        let at = (from + done as u64) as i64;
+        // SAFETY: `buf` is writable for `piece` bytes and, like `at` and the block, outlives
+        // the read, which is waited for.
+        let (st, got) = waited.run(|event, block| unsafe {
+            read_hook_body(
+                source,
+                event,
+                none,
+                none,
+                block,
+                buf.0,
+                piece as u32,
+                &at,
+                source_key,
+            )
+        });
+        if st < 0 {
+            moved(source, at as u64);
+            // the end after some bytes is a shorter copy
+            let end = st == STATUS_END_OF_FILE && done > 0;
+            return (if end { STATUS_SUCCESS } else { st }, done);
+        }
+        let put = (to + done as u64) as i64;
+        // SAFETY: as above; `got` bytes of `buf` were read.
+        let (st, landed) = waited.run(|event, block| unsafe {
+            write_hook_body(
+                dest, event, none, none, block, buf.0, got as u32, &put, dest_key,
+            )
+        });
+        if st < 0 {
+            return (st, done + landed);
+        }
+        done += landed;
+        moved(source, at as u64 + got as u64);
+        moved(dest, put as u64 + landed as u64);
+        if got < piece || landed < got {
+            break;
+        }
+    }
+    (STATUS_SUCCESS, done)
 }

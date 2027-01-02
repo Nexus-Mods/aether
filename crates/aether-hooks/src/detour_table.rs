@@ -231,6 +231,28 @@ macro_rules! detour_table {
                 ) -> NTSTATUS,
                 on_panic: STATUS_HOOK_PANICKED,
             }
+            // What `CopyFile` and its kin copy with since Windows 11 22H2: two handles and no buffer.
+            // Unhooked, every copy with a director file at either end fails with
+            // `ERROR_INVALID_HANDLE`. Absent before, and there `CopyFile` reads and writes.
+            {
+                export: "NtCopyFileChunk",
+                stat: [CopyChunk = 61],
+                tramp: TRAMP_COPY_CHUNK: NtCopyFileChunkFn,
+                install: IfPresent, group: File, flags: [],
+                hook: copy_chunk_hook = copy_chunk_hook_body(
+                    source: HANDLE,
+                    dest: HANDLE,
+                    event: HANDLE,
+                    iosb: *mut c_void,
+                    length: u32,
+                    source_offset: *const i64,
+                    dest_offset: *const i64,
+                    source_key: *const u32,
+                    dest_key: *const u32,
+                    flags: u32,
+                ) -> NTSTATUS,
+                on_panic: STATUS_HOOK_PANICKED,
+            }
             {
                 export: "NtCreateSection",
                 stat: [CreateSection = 9],

@@ -699,6 +699,35 @@ is the case still not delivered; `iocp_binds` counts those. `FailImmediately` ne
 `false` means the caller is willing to block for the lock, and an immediate grant satisfies that
 strictly better than waiting.
 
+## Copying a file
+
+`NtCopyFileChunk` with a director file at either end answers as it does for two real files.
+
+### `copy_chunk_hook_body`: read and written here, by the read and write hooks' bodies
+
+From `hook/file_io.rs`.
+
+`CopyFile`, `CopyFileEx` and `CopyFile2` copy with this call since Windows 11 22H2. It takes two
+handles, so NT refuses a synthetic one: `STATUS_INVALID_HANDLE`, which the program sees as the copy
+failing. The export is absent on older hosts and under Wine, where a copy is reads and writes.
+
+- **One code path for the bytes.** Each piece (1 MiB at most) goes through `read_hook_body` and
+  `write_hook_body`, which take real handles and synthetic ones, so cache invalidation, the size a
+  handle reports, append-only handles and a full disk are theirs.
+- **A real handle may be asynchronous.** Its part is given an event of the shim's own and waited for.
+  The event's low bit is set, so that a completion port the program bound to the file hears nothing of
+  the parts. The program's own event is set once, at the end.
+- **Measured on Windows 11** and compared in `tests/harness/copies.rs`: a copy that runs past the end
+  of the source is shorter and succeeds, one that begins at the end or past it is
+  `STATUS_END_OF_FILE` with a count of 0, one of no bytes succeeds, and a synchronous file's position
+  is left after the last byte copied.
+
+`CopyFile` of 1 MiB or more first asks both files for `FileVolumeNameInformation`, and trusts the
+length. `fuse_query_information` answers it with the device of the drive the path is on.
+
+**An information class nothing here knows is answered with zeros**, not with the caller's own
+uninitialised buffer: a length among them is then 0.
+
 ## Flushing a mapped view
 
 `NtFlushVirtualMemory` in a view of a director file answers as it does in a read-only view of a real

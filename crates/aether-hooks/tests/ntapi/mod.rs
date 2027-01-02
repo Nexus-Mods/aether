@@ -86,7 +86,7 @@ type NtDeleteFileFn = unsafe extern "system" fn(*const ObjectAttributes) -> i32;
 type NtSetInformationFileFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> i32;
 
-fn ntdll_proc(name: &str) -> Option<*const c_void> {
+pub(crate) fn ntdll_proc(name: &str) -> Option<*const c_void> {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     let mut n: Vec<u8> = b"ntdll.dll\0".to_vec();

@@ -206,6 +206,10 @@ pub(crate) type NtQueryObjectFn = unsafe extern "system" fn(
     *mut u32,    // ReturnLength
 ) -> NTSTATUS;
 
+/// `FileVolumeNameInformation`: a u32 byte length and the name of the volume's device
+/// (`\Device\HarddiskVolume3`), as `FileNameInformation` lays out a file's.
+pub(crate) const FILE_VOLUME_NAME_INFORMATION: u32 = 58;
+
 /// `ObjectNameInformation` (class 1): an `OBJECT_NAME_INFORMATION`, which is a
 /// `UNICODE_STRING` followed by the NUL-terminated name it points at.
 pub(crate) const OBJECT_NAME_INFORMATION: u32 = 1;
@@ -288,6 +292,20 @@ pub(crate) type NtWriteFileFn = unsafe extern "system" fn(
     u32,           // Length
     *const i64,    // ByteOffset
     *const u32,    // Key
+) -> NTSTATUS;
+
+/// `NtCopyFileChunk` (Windows 11 22H2 and later): copies between two open files.
+pub(crate) type NtCopyFileChunkFn = unsafe extern "system" fn(
+    HANDLE,      // SourceHandle
+    HANDLE,      // DestHandle
+    HANDLE,      // Event
+    *mut c_void, // IoStatusBlock
+    u32,         // Length
+    *const i64,  // SourceOffset
+    *const i64,  // DestOffset
+    *const u32,  // SourceKey
+    *const u32,  // DestKey
+    u32,         // Flags
 ) -> NTSTATUS;
 
 /// `STATUS_END_OF_FILE`.

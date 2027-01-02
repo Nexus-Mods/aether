@@ -2,8 +2,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::{
-    close_hook_body, compress_key_hook_body, cpiw_hook_body, create_hook_body,
-    create_key_hook_body, create_key_tx_hook_body, create_section_hook_body,
+    close_hook_body, compress_key_hook_body, copy_chunk_hook_body, cpiw_hook_body,
+    create_hook_body, create_key_hook_body, create_key_tx_hook_body, create_section_hook_body,
     create_user_process_hook_body, delete_hook_body, delete_key_hook_body,
     delete_value_key_hook_body, dup_hook_body, enum_key_hook_body, enum_value_hook_body,
     flush_hook_body, flush_key_hook_body, flush_view_hook_body, ldr_load_dll_hook_body,

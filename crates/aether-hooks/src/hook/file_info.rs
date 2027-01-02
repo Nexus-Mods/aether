@@ -14,9 +14,9 @@ use crate::ntdef::{
     FILE_FS_DEVICE_INFORMATION, FILE_ID_INFORMATION, FILE_INTERNAL_INFORMATION,
     FILE_NAME_INFORMATION, FILE_NETWORK_OPEN_INFORMATION, FILE_NORMALIZED_NAME_INFORMATION,
     FILE_POSITION_INFORMATION, FILE_STANDARD_INFORMATION, FILE_STAT_INFORMATION,
-    OBJECT_NAME_INFORMATION, OBJECT_NAME_INFORMATION_HEADER, STATUS_BUFFER_OVERFLOW,
-    STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_OBJECT_NAME_INVALID,
-    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    FILE_VOLUME_NAME_INFORMATION, OBJECT_NAME_INFORMATION, OBJECT_NAME_INFORMATION_HEADER,
+    STATUS_BUFFER_OVERFLOW, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE,
+    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
 use crate::synth_file::FileView;
 use aether_ntlayout::spoofed_object_name;
@@ -329,6 +329,27 @@ unsafe fn fuse_query_information(
             unsafe { crate::ntbuf::iosb_set(iosb, status, written) };
             status
         }
+        FILE_VOLUME_NAME_INFORMATION => {
+            // `CopyFile` asks it of both files of a copy of 1 MiB or more, and copies as many
+            // bytes as the length says. The device of the drive the file's path is on: a
+            // real file beside it gives the same.
+            let device =
+                synth_final_path(handle).and_then(|path| path.get(..2).and_then(device_for_drive));
+            let Some(device) = device else {
+                return STATUS_INVALID_HANDLE;
+            };
+            // SAFETY: `info` is non-null and valid for `length` bytes (hook/mod.rs).
+            let buf = unsafe { caller_buf(info, length as usize) };
+            let (fit, written) = put_file_name(&device, buf);
+            let status = match fit {
+                Fit::Mismatch => return STATUS_INFO_LENGTH_MISMATCH,
+                Fit::Overflow => STATUS_BUFFER_OVERFLOW,
+                Fit::Fits => STATUS_SUCCESS,
+            };
+            // SAFETY: same NT-pointer contract as this fn (hook/mod.rs).
+            unsafe { crate::ntbuf::iosb_set(iosb, status, written) };
+            status
+        }
         FILE_ID_INFORMATION => {
             // VolumeSerialNumber u64 @0 | FileId (128 bits) @8 = 24. What
             // `GetFileInformationByHandleEx(FileIdInfo)` asks, which is how
@@ -395,9 +416,14 @@ unsafe fn fuse_query_information(
             // A metadata class with no arm of its own (77
             // `FileStatBasicInformation`, which Wine's kernelbase asks on a
             // handle) is filled as the by-name query fills it. Success with
-            // nothing written hands the caller its own uninitialised buffer.
+            // nothing written hands the caller its own uninitialised buffer, so a class
+            // nothing here knows is all zeros: a length among them is then 0.
             let written = match aether_ntlayout::by_name_info_len(class) {
-                None => 0,
+                None => {
+                    // SAFETY: `info` is non-null and valid for `length` bytes (hook/mod.rs).
+                    unsafe { caller_buf(info, length as usize) }.fill(0);
+                    0
+                }
                 Some(need) if (length as usize) < need => return STATUS_INFO_LENGTH_MISMATCH,
                 Some(need) => {
                     // SAFETY: `info` is non-null and `length` covers the structure (checked above).

@@ -3,6 +3,21 @@
 What each Aether release changes for a director or a program built on
 Aether's crates. Newest first.
 
+## Unreleased
+
+### Fixed
+
+- `CopyFile` and its kin failed with `ERROR_INVALID_HANDLE` on Windows 11 22H2
+  and later when either file was a director's: they copy with
+  `NtCopyFileChunk`, which the shim did not hook. Any program that copies a
+  file under a root lost it, .NET's `File.Copy` included (SMAPI's backup of
+  the saves, among others). The shim now copies such a file itself, with
+  ordinary READs and WRITEs; two real files are still NT's to copy.
+- `NtQueryInformationFile(FileVolumeNameInformation)` of a director file
+  answered success and wrote nothing, and `CopyFile` of a file of 1 MiB or
+  more then crashed on the length it read there. It names the volume of the
+  file's path now. A class the shim does not know is answered with zeros.
+
 ## 1.2.2
 
 ### Fixed
